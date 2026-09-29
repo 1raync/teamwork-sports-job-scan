@@ -38,6 +38,7 @@ Read `profile.md` (gitignored, the user's own). If it doesn't exist, stop and as
 - Flags: copy any lines from the Flags section of candidates.md in <10 words each, with the URL.
 - One line with the highest ID per pass (P1 / P2 / P3 / P4) from candidates.md.
 - Tag sourcing: [src](URL) for anything fetched, [mem] for inference. Never emit citation tags.
+- Write pay as `\$17.13` — two bare `$` on one line render as LaTeX math in VS Code's preview.
 - If zero new roles: say so in one line, still commit (`--reported ""`), and do not pad.
 
 ## Notes on the data

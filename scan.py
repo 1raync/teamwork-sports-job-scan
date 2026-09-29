@@ -408,7 +408,7 @@ def write_markdown(rows: list[dict], info: dict, state: dict) -> None:
         md += [f"## {title} ({len(sub)})", hdr] + [line(r) for r in sub] + [""]
     excl = [r for r in rows if r["bucket"] == "excluded"]
     md += [f"## Excluded ({len(excl)}) — titles in out/all_new.json (bucket=excluded); not listed here to save tokens", ""]
-    (OUT / "candidates.md").write_text("\n".join(md))
+    (OUT / "candidates.md").write_text("\n".join(md), encoding="utf-8")  # 📍 breaks Windows' cp1252 default
 
 
 # --------------------------------------------------------------------------- #

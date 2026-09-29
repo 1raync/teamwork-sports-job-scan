@@ -3,6 +3,10 @@
 Replaces ~40 WebFetch calls per run with one Python script. Claude only reads a ~3k-token
 candidate list, judges fit, and writes the report.
 
+Example report (top of a real run, rendered in VS Code):
+
+![Example scan report](docs/example-report.png)
+
 ## Setup
 
 ```bash
