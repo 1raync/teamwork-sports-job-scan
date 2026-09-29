@@ -1,0 +1,5 @@
+out/
+.venv/
+__pycache__/
+state.json
+profile.md
