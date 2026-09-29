@@ -19,7 +19,9 @@ python scan.py status                                  # sanity check: prints wa
 
 To tailor it to your search, edit `profile.md` (what Claude judges fit against) and `config.py`
 (`HOME_REGEX` for your area, `T1`/`T2`/`T3` interest keywords, exclusions, and the Pass 4 team list).
-`state.json` is created on the first `commit`.
+`state.json` is created on the first `commit` — you don't need to copy `state.example.json`; it's there
+to show the format (watermark = highest job ID seen, `seen`/`log` = what you were told about,
+`fetched` = every ID pulled, so nothing resurfaces).
 
 ## Weekly / ad-hoc run (with Claude Code)
 
@@ -42,8 +44,8 @@ python scan.py commit --reported 2191984,2192016 --mode manual
 |---|---|
 | `scan.py` | fetch, parse, dedupe, score, commit |
 | `config.py` | home-area regex, lists searched (passes 1–4), keyword tiers, exclusions — edit this to tune |
-| `profile.md` | your profile for Claude's fit judgment (gitignored; start from `profile.example.md`) |
-| `state.json` | watermark, seen (reported) IDs, fetched IDs, 15-day log (gitignored; created on first commit) |
+| `profile.md` | your profile for Claude's fit judgment (gitignored; start from `profile.example.md`, a filled-in real example) |
+| `state.json` | watermark, seen (reported) IDs, fetched IDs, 15-day log (gitignored; created on first commit; format in `state.example.json`) |
 | `out/candidates.md` | what Claude reads |
 | `out/run.json` | highest ID per pass, flags, all fetched IDs (consumed by `commit`) |
 | `out/all_rows.json` | raw rows from the last run (for `scan.py rescore`) |

@@ -1,11 +1,16 @@
-# Profile (example — copy to profile.md and edit)
+# Profile (example — copy to profile.md and make it yours)
 
-Claude judges fit against this. Keep `config.py` in sync: `HOME_REGEX` for location, `T1`/`T2`/`T3` for
-interest keywords, `HARD_EXCLUDE`/`EXCLUDE` for exclusions.
+Claude judges fit against this file. The example below is a real one (an LA-based bioengineering student
+looking for sports-science and analytics roles); swap in your own location, interests, and exclusions.
 
-- Location: <your city> — mark local/remote roles with 📍, but include strong matches anywhere.
+Keep `config.py` in sync so the script's keyword scoring matches what you write here:
+`HOME_REGEX` for location, `T1`/`T2`/`T3` for your interest tiers, `HARD_EXCLUDE`/`EXCLUDE` for exclusions,
+and `PASS4_ORGS` for teams you want spot-checked.
+
+- Location: Los Angeles — mark LA/remote roles with 📍, but include strong matches anywhere.
 - Level: intern, part-time, entry-level, apprentice, fellow, associate, assistant.
-- Interests, priority order: (1) <top interest, e.g. sports science / performance>;
-  (2) <second, e.g. analytics>; (3) <third, e.g. product / sports tech>.
-- Excluded: <e.g. ticket sales, sponsorship sales, hospitality, food & bev, security, culinary>.
+- Interests, priority order: (1) sports science / biomechanics / performance science;
+  (2) analyst & analytics roles in sports, team-side preferred over betting; (3) product roles in sports
+  (PM, product design, sports tech).
+- Excluded: ticket sales, sponsorship sales, hospitality, food & bev, security, culinary.
 - Manager/Director-level but on-topic roles go in a short "Borderline / stretch" table, not the main one.
