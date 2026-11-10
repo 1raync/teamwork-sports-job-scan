@@ -87,6 +87,10 @@ STALE_GAP = 3000           # newest - watermark bigger than this => watermark st
 # ---- Level buckets -------------------------------------------------------------
 EARLY_LEVELS = {"intern", "entry level", "part time", "fellow", "apprentice"}
 SENIOR_LEVELS = {"manager", "director", "senior"}
+# Senior titles with no tier hit are normally excluded; these words send them to Stretch instead.
+# DECIDED 2026-11-02: narrow rescue list (Kroenke "Manager, Research" was hidden). Rejected: all senior no-hit to
+# Other (~25 rows/run, mostly camp directors) and bare words in T1 (T1 overrides HARD_EXCLUDE).
+SENIOR_RESCUE = [r"research", r"baseball", r"performance", r"scien", r"player"]
 
 # ---- Title scoring -------------------------------------------------------------
 # Tier 1: sports science / biomechanics / performance science (priority 1)
@@ -98,6 +102,10 @@ T1 = [
     r"performance intern", r"motion capture", r"force plate", r"trackman",
     r"hawk-?eye", r"rapsodo", r"kinatrax", r"player health", r"physical development",
     r"sport & data", r"sport and data", r"performance analyst", r"performance staff",
+    # DECIDED 2026-11-02: clinician-scientist / research roles are T1 (Browns Sports Medicine Fellowship landed in
+    # Other with no hit). Note T1 overrides HARD_EXCLUDE, so these must stay specific. Rejected: putting them in T2.
+    r"sports medicine", r"health (&|and) performance", r"clinician.?scien", r"injury", r"return to play",
+    r"research (specialist|scientist|associate|coordinator)",
 ]
 # Tier 2: analytics / analyst / baseball-basketball ops (priority 2)
 T2 = [
@@ -108,7 +116,11 @@ T2 = [
     r"baseball systems", r"scouting", r"\bscouts?\b", r"player development", r"player evaluation",
     r"projections", r"forecasting", r"insights", r"strategy", r"synergy",
     r"statistic", r"\bstats?\b", r"data (specialist|engineer|architect|analyst)",
-    r"machine learning", r"\bai\b", r"modeling",
+    r"machine learning", r"\bai\b", r"modeling", r"clinician",
+    # DECIDED 2026-11-09: fellow(ship) moved here from T1 so HARD_EXCLUDE beats it (2026-11-09 run put Brooklyn
+    # Marketing/Partnerships Fellows in Main). Science fellowships still hit T1 via their other words.
+    # Rejected: keeping it in T1 with extra business-word excludes (hand-maintained, leaky).
+    r"\bfellow(ship)?\b",
 ]
 # Tier 3: product / sports tech (priority 3)  — deliberately narrow: no bare "engineer"/"technology"
 T3 = [
@@ -116,13 +128,13 @@ T3 = [
     r"software (engineer|developer|engineering)", r"\bdeveloper\b", r"data engineer",
     r"machine learning", r"sports? technology", r"systems technician", r"systems operator",
     r"tracking technician", r"application programmer", r"\bux\b", r"coaching & technology",
-    r"coaching and technology", r"technology assistant", r"technology analyst",
+    r"coaching and technology", r"technology assistant", r"technology analyst", r"baseball technology",
 ]
 # HARD exclusions: always win, even if a tier keyword also matches
 HARD_EXCLUDE = [
     r"cybersecurity", r"accounts? (receivable|payable)", r"accounting", r"payroll", r"human resource",
     r"\bhr\b", r"hris", r"total rewards", r"\bcrm\b", r"ticket", r"compliance", r"maintenance",
-    r"building engineer", r"broadcast", r"production", r"\bvideo\b", r"marketing", r"partnership",
+    r"building engineer", r"broadcast", r"production", r"marketing", r"partnership",
     r"sponsorship", r"hospitality", r"\bfood\b", r"beverage", r"culinary", r"retail", r"merchandis",
     r"security", r"devops", r"site reliability", r"it (service|support|event|technician|representative)",
     r"help ?desk", r"network", r"web develop", r"ecommerce", r"graphic", r"social media",
@@ -149,7 +161,9 @@ EXCLUDE = [
     r"internship program", r"season internship", r"spring intern$", r"office assistant", r"accountant",
     r"concierge", r"dining", r"barback", r"externship", r"volunteer", r"ceremo", r"seasonal assistant",
     r"residential", r"videograph", r"producer", r"championship", r"festival", r"\bcoach\b(?!ing & tech)",
-    r"clinician", r"customization", r"site optimization", r"program specialist", r"match captain",
+    # DECIDED 2026-11-02: \bvideo\b moved here from HARD so "Baseball Technology & Video" (Tigers, Phillies) can win
+    # on a tier hit; broadcast/production stay HARD. "clinician" moved to T2.
+    r"\bvideo\b", r"customization", r"site optimization", r"program specialist", r"match captain",
     r"experience associate", r"support staff", r"admissions", r"audio", r"\bav\b", r"systems support",
     r"customer success", r"brand", r"development coordinator", r"business administration",
 ]

@@ -194,8 +194,10 @@ def score(row: dict) -> dict:
         bucket, pts = ("stretch" if senior else "adjacent"), 5 + (3 if early else 0)
     elif excl:
         bucket, pts = "excluded", -1
+    elif senior:
+        bucket, pts = ("stretch" if _any(C.SENIOR_RESCUE, t) else "excluded"), 0
     else:
-        bucket, pts = ("excluded" if senior else "other"), 0
+        bucket, pts = "other", 0
     if re.search(C.HOME_REGEX, row["location"], re.I):
         pts += 5
         row["la"] = True
@@ -405,7 +407,19 @@ def write_markdown(rows: list[dict], info: dict, state: dict) -> None:
         sub = [r for r in rows if r["bucket"] == bucket]
         if not sub:
             continue
-        md += [f"## {title} ({len(sub)})", hdr] + [line(r) for r in sub] + [""]
+        # One row per (title, org): a single posting copied per region (77 SponsorUnited rows) buried the real ones.
+        # The row shown is the first in sort order (LA-boosted score first); the other IDs are listed so they can be
+        # passed to --reported.
+        groups = {}
+        for r in sub:
+            groups.setdefault((r["title"].strip().lower(), r["org"]), []).append(r)
+        lines = []
+        for g in groups.values():
+            s = line(g[0])
+            if len(g) > 1:
+                s = s[:-2] + f" · ×{len(g)} copies, other IDs: {','.join(str(r['id']) for r in g[1:])} |"
+            lines.append(s)
+        md += [f"## {title} ({len(sub)} rows, {len(groups)} unique)", hdr] + lines + [""]
     excl = [r for r in rows if r["bucket"] == "excluded"]
     md += [f"## Excluded ({len(excl)}) — titles in out/all_new.json (bucket=excluded); not listed here to save tokens", ""]
     (OUT / "candidates.md").write_text("\n".join(md), encoding="utf-8")  # 📍 breaks Windows' cp1252 default

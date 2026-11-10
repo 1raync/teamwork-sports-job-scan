@@ -33,8 +33,16 @@ Read `profile.md` (gitignored, the user's own). If it doesn't exist, stop and as
 - TLDR first: count of new roles, the single best fit (linked), and `Watermark W_read → W_written`
   (both numbers are in `out/run.json` and the commit output).
 - Table: Role (linked) | Org | Location | Level | Age | Why it fits — sorted by fit, not date.
-- Short "Borderline / stretch" table.
+- Short "Borderline / stretch" table. Anything "worth a glance" (e.g. vague Other-bucket titles) goes here
+  as a normal row, never as a side note below the tables, and its ID goes in `--reported`.
+  DECIDED: rows only, no side notes. A one-line note under the table got skimmed past (Dodgers
+  Affiliate Development Associate, 2192397) and was left out of the reported log.
 - Deep-dive on the top 1–2 postings.
+- "Dropped" list at the end: every Main / Stretch / Adjacent / Other row not in a table, as `ID — reason`
+  (≤3 words), grouped by bucket. Obvious junk (custodian, Santa Claus) may be one line per bucket:
+  `Other: 41 rows — non-sports-ops jobs`. Collapsed duplicate groups count as one entry.
+  DECIDED: force an explicit verdict on every surfaced row. The Browns Sports Medicine Fellowship (2197764)
+  was skimmed past as "clinical" without opening it. Rejected: opening every vague posting (too many tokens).
 - Flags: copy any lines from the Flags section of candidates.md in <10 words each, with the URL.
 - One line with the highest ID per pass (P1 / P2 / P3 / P4) from candidates.md.
 - Tag sourcing: [src](URL) for anything fetched, [mem] for inference. Never emit citation tags.
