@@ -255,7 +255,10 @@ def paged_list(name: str, params: dict, page_all: bool, W: int, cutoff_id: int,
             add_row(all_rows, r, name)
             highest[name] = max(highest.get(name, 0), r["id"])
         last = rows[-1]
-        if not page_all or last["id"] <= W or last["id"] < cutoff_id or page >= 6:
+        if not page_all or last["id"] <= W or last["id"] < cutoff_id:
+            return
+        if page >= C.MAX_PAGES:
+            flag(f"{name}: page cap {C.MAX_PAGES} hit at id {last['id']} (W {W}, cutoff {cutoff_id}) — older rows not fetched")
             return
         if last["age_days"] is not None and last["age_days"] > C.CEILING_DAYS:
             return
@@ -263,6 +266,10 @@ def paged_list(name: str, params: dict, page_all: bool, W: int, cutoff_id: int,
 
 
 def run(args) -> None:
+    if args.ceiling_days:
+        C.CEILING_DAYS = args.ceiling_days
+        C.MAX_PAGES = max(C.MAX_PAGES, 10)
+        flag(f"lookback widened for this run: ceiling {C.CEILING_DAYS} days, page cap {C.MAX_PAGES}")
     state = load_state()
     W = int(state.get("watermark", 0))
     seen = set(int(x) for x in state.get("seen", []))
@@ -282,7 +289,7 @@ def run(args) -> None:
         flag(f"watermark {W} newer than newest id {newest_guess} — ignoring W, using {C.CEILING_DAYS}-day window")
         W = 0
 
-    print(f"W={W}  newest≈{newest_guess}  14-day cutoff id≈{cutoff_id}", file=sys.stderr)
+    print(f"W={W}  newest≈{newest_guess}  {C.CEILING_DAYS}-day cutoff id≈{cutoff_id}", file=sys.stderr)
 
     # Pass 1 + 2
     for pname, lists in (("P1", C.PASS1), ("P2", C.PASS2)):
@@ -357,7 +364,7 @@ def finalize(all_rows, W, seen, fetched_before, highest, started, state, newest_
 
     run_info = {
         "started_utc": started.isoformat(timespec="seconds"),
-        "watermark_read": W, "newest_id": newest, "cutoff_id": cutoff_id,
+        "watermark_read": W, "newest_id": newest, "cutoff_id": cutoff_id, "ceiling_days": C.CEILING_DAYS,
         "highest": {k: highest.get(k) for k in ("P1", "P2", "P3", "P4")},
         "rows_fetched": len(all_rows), "new_rows": len(new_rows),
         "flags": FLAGS, "fetched_ids": sorted(all_rows),
@@ -380,6 +387,7 @@ def rescore(args) -> None:
     state = load_state()
     rows = {r["id"]: r for r in json.loads((OUT / "all_rows.json").read_text())}
     prev = json.loads((OUT / "run.json").read_text())
+    C.CEILING_DAYS = prev.get("ceiling_days", C.CEILING_DAYS)  # keep a widened run's window on rescore
     for r in rows.values():
         for k in ("tier", "bucket", "score", "why", "la", "id_age_days"):
             r.pop(k, None)
@@ -396,7 +404,7 @@ def write_markdown(rows: list[dict], info: dict, state: dict) -> None:
                 f"{r['level']} | {r['age'] or '~'+str(r['id_age_days'])+'d'} | {r['why'] or ''} |")
     hdr = "| ID | Title | Org | Location | Level | Age | Hit |\n|---|---|---|---|---|---|---|"
     md = [f"# Candidates — run {info['started_utc']}Z",
-          f"W read {info['watermark_read']} · newest {info['newest_id']} · 14-day cutoff id {info['cutoff_id']} · "
+          f"W read {info['watermark_read']} · newest {info['newest_id']} · {C.CEILING_DAYS}-day cutoff id {info['cutoff_id']} · "
           f"last run {state.get('last_run')} · highest/pass {info['highest']}", ""]
     if info["flags"]:
         md += ["## Flags"] + [f"- {f}" for f in info["flags"]] + [""]
@@ -482,6 +490,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
     r = sub.add_parser("run"); r.add_argument("--no-pass4", action="store_true"); r.add_argument("--verbose", action="store_true")
+    r.add_argument("--ceiling-days", type=int, default=0, help="widen the lookback for this run only (after a long gap)")
     d = sub.add_parser("detail"); d.add_argument("urls", nargs="+")
     c = sub.add_parser("commit"); c.add_argument("--reported", default=""); c.add_argument("--mode", default="manual")
     sub.add_parser("status"); sub.add_parser("rescore")

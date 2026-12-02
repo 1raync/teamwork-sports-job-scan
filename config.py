@@ -83,6 +83,10 @@ IDS_PER_DAY = 165          # rough posting rate on weekdays [mem]
 CEILING_DAYS = 14          # hard ceiling for "new"
 SEEN_DAYS = 15             # prune seen/log rows older than this
 STALE_GAP = 3000           # newest - watermark bigger than this => watermark stale
+MAX_PAGES = 6              # per paged list (100 rows/page); hitting it is flagged
+# DECIDED 2026-11-30: after a long gap (21 days), widen the window for that run only with
+# `scan.py run --ceiling-days N` (also lifts MAX_PAGES to 10). Rejected: raising CEILING_DAYS here, which
+# would make every weekly run surface 3-week-old postings.
 
 # ---- Level buckets -------------------------------------------------------------
 EARLY_LEVELS = {"intern", "entry level", "part time", "fellow", "apprentice"}
@@ -106,6 +110,8 @@ T1 = [
     # Other with no hit). Note T1 overrides HARD_EXCLUDE, so these must stay specific. Rejected: putting them in T2.
     r"sports medicine", r"health (&|and) performance", r"clinician.?scien", r"injury", r"return to play",
     r"research (specialist|scientist|associate|coordinator)",
+    r"athletic development",  # DECIDED 2026-11-30: SKC "Head of Athletic Development" sat in Excluded (no hit)
+    r"medical team",  # specific enough for T1; must beat HARD "attendant" (Kroenke "Medical Team Attendant")
 ]
 # Tier 2: analytics / analyst / baseball-basketball ops (priority 2)
 T2 = [
@@ -129,14 +135,18 @@ T3 = [
     r"machine learning", r"sports? technology", r"systems technician", r"systems operator",
     r"tracking technician", r"application programmer", r"\bux\b", r"coaching & technology",
     r"coaching and technology", r"technology assistant", r"technology analyst", r"baseball technology",
+    r"\binnovation\b",  # DECIDED 2026-11-30: NHL "Manager, Innovation – Technology" sat in Excluded (no hit)
 ]
 # HARD exclusions: always win, even if a tier keyword also matches
 HARD_EXCLUDE = [
     r"cybersecurity", r"accounts? (receivable|payable)", r"accounting", r"payroll", r"human resource",
-    r"\bhr\b", r"hris", r"total rewards", r"\bcrm\b", r"ticket", r"compliance", r"maintenance",
+    r"\bhr\b", r"hris", r"total rewards", r"compliance", r"maintenance",
     r"building engineer", r"broadcast", r"production", r"marketing", r"partnership",
     r"sponsorship", r"hospitality", r"\bfood\b", r"beverage", r"culinary", r"retail", r"merchandis",
     r"security", r"devops", r"site reliability", r"it (service|support|event|technician|representative)",
+    # DECIDED 2026-11-30: analyst/analytics titles survive "crm"/"ticket" (D.C. United "Analyst, CRM & Strategy" was
+    # hard-excluded). Rejected: dropping crm/ticket from HARD entirely (would surface every ticket-sales role).
+    r"^(?!.*analy).*\bcrm\b", r"^(?!.*analy).*ticket",
     r"help ?desk", r"network", r"web develop", r"ecommerce", r"graphic", r"social media",
     r"youth .*coach", r"class coach", r"skills coach", r"referee", r"umpire", r"mascot",
     r"aquatic", r"ride ", r"life support", r"finance", r"financial", r"legal", r"counsel",
@@ -157,10 +167,16 @@ EXCLUDE = [
     r"front desk", r"cashier", r"steward", r"porter", r"runner", r"crew", r"laborer",
     r"golf", r"tennis", r"pickleball", r"gymnastics", r"tournament", r"contractor", r"announcer",
     r"\bdj\b", r"facilit", r"kitchen", r"banquet", r"catering", r"\bspa\b", r"promotion",
-    r"game ?day", r"stadium", r"field (operations|management)", r"operations? (intern|worker|coordinator|internship)",
+    # DECIDED 2026-11-30: only venue-side operations internships are soft-excluded (Nationals "Major League Operations
+    # Intern" was hidden). Rejected: keeping the bare "operations intern" pattern.
+    r"game ?day", r"stadium", r"field (operations|management)", r"operations? (worker|coordinator)",
+    r"(stadium|ballpark|game) operations? intern",
     r"internship program", r"season internship", r"spring intern$", r"office assistant", r"accountant",
     r"concierge", r"dining", r"barback", r"externship", r"volunteer", r"ceremo", r"seasonal assistant",
-    r"residential", r"videograph", r"producer", r"championship", r"festival", r"\bcoach\b(?!ing & tech)",
+    # DECIDED 2026-11-30: associate/assistant/affiliate coach titles go to Other (Brewers "Associate Coach - Pitching"
+    # was hidden). Rejected: un-excluding all coach titles (camp/club coaches flood Other).
+    r"residential", r"videograph", r"producer", r"championship", r"festival",
+    r"^(?!.*\b(associate|assistant|affiliate)\b).*\bcoach\b(?!ing & tech)",
     # DECIDED 2026-11-02: \bvideo\b moved here from HARD so "Baseball Technology & Video" (Tigers, Phillies) can win
     # on a tier hit; broadcast/production stay HARD. "clinician" moved to T2.
     r"\bvideo\b", r"customization", r"site optimization", r"program specialist", r"match captain",
@@ -168,7 +184,8 @@ EXCLUDE = [
     r"customer success", r"brand", r"development coordinator", r"business administration",
 ]
 # Titles that look excluded but are worth surfacing anyway (adjacent to interests)
-ADJACENT = [r"athletic train", r"dietitian", r"nutrition", r"physical therap", r"rehab"]
+# DECIDED 2026-11-30: "medical" here, not T1 — T1 overrides HARD_EXCLUDE and would pull in "Medical Event Staff".
+ADJACENT = [r"athletic train", r"dietitian", r"nutrition", r"physical therap", r"rehab", r"\bmedical\b"]
 
 # Orgs that are betting / gambling (analytics there is lower priority)
 BETTING_ORGS = [r"swish", r"prizepicks", r"draftkings", r"bet365", r"fanduel", r"akara"]
