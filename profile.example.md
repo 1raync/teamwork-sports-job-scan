@@ -5,7 +5,7 @@ looking for sports-science and analytics roles); swap in your own location, inte
 
 Keep `config.py` in sync so the script's keyword scoring matches what you write here:
 `HOME_REGEX` for location, `T1`/`T2`/`T3` for your interest tiers, `HARD_EXCLUDE`/`EXCLUDE` for exclusions,
-and `PASS4_ORGS` for teams you want spot-checked.
+and `CROSSCHECKS` for the keyword searches that double-check the firehose.
 
 - Location: Los Angeles — mark LA/remote roles with 📍, but include strong matches anywhere.
 - Level: intern, part-time, entry-level, apprentice, fellow, associate, assistant.

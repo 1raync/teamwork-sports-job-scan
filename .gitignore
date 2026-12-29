@@ -2,4 +2,6 @@ out/
 .venv/
 __pycache__/
 state.json
+state.backup-*.json
 profile.md
+.chrome-profile/

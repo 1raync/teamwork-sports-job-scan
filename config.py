@@ -1,9 +1,8 @@
 """Search configuration for the TeamWork Online scanner.
 
 Edit this file to change what gets searched and how titles are scored.
-All list URLs use the /jobs-in-sports?... query form because Cloudflare
-sometimes challenges the path-style pages (org pages, job detail pages)
-while letting query URLs through.
+Every page is fetched through a real Chrome attached over CDP (see Fetching below): since Dec 2026 Cloudflare
+challenges every job-listing page for scripted clients.
 """
 
 BASE = "https://www.teamworkonline.com"
@@ -12,81 +11,65 @@ BASE = "https://www.teamworkonline.com"
 # Case-insensitive regex against the posting's location text. Include "remote" if remote counts.
 HOME_REGEX = r"los angeles|inglewood|el segundo|anaheim|pasadena|santa monica|long beach|carson|\bLA\b|remote"
 
-# ---- Level / category ids used by TeamWork Online ---------------------------
+# ---- Fetching: a real Chrome attached over CDP -----------------------------------
+# DECIDED 2026-12-28: fetch through a normally launched Chrome with a dedicated profile (cleared by one human click,
+# clearance kept in the profile), attached over CDP. Since Dec 2026 Cloudflare's managed challenge covers every
+# job-listing path for scripted clients. Rejected: requests, curl_cffi browser impersonation and Playwright-launched
+# Chrome (all tested 2026-12-28: 403 challenge).
+CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+CDP_PORT = 9222                  # Chrome binds this to 127.0.0.1; never sign into accounts in this profile
+PROFILE_DIR = ".chrome-profile"  # relative to the project folder; gitignored
+# DECIDED 2026-12-28: wait up to 120 s for a challenge to clear (the user may click it), then exit 3 and leave Chrome
+# open so Claude can ask for a click and re-run. Rejected: a separate warm-up command before every run.
+CHALLENGE_WAIT_S = 120
+
+# ---- Level ids used by TeamWork Online ---------------------------------------
 LEVEL = {"intern": 97, "entry": 98, "part_time": 102}
-CATEGORY = {"player_ops": 344, "tech_services": 347}
 
-# ---- Pass 1: level lists ------------------------------------------------------
-# (name, params dict, page_all?)  page_all=False => page 1 only
-PASS1 = [
-    ("Intern",            {"career_level_ids[]": 97}, True),
-    ("Entry",             {"career_level_ids[]": 98}, True),
-    ("PT x Player Ops",   {"career_level_ids[]": 102, "category_ids[]": 344}, True),
-    ("PT x Tech Svcs",    {"career_level_ids[]": 102, "category_ids[]": 347}, True),
-    ("PT (all) p1 only",  {"career_level_ids[]": 102}, False),
+# ---- Firehose: the unfiltered newest-first list, paged by publish date ---------
+# DECIDED 2026-12-28: one unfiltered list replaces passes 1-4. In the trial it held every in-window row of all 20
+# old searches (0 of ~1,500 missing); the extra rows it adds all score as Excluded. Rejected: keeping the filtered
+# passes (3 min of fetching for a subset), org pages (never useful), path lists (ignore ?page=).
+FIREHOSE = ("Firehose", {})
+# 100 rows/page, ~1.1-1.4 pages per day of postings (Dec 2026; busier in season). Hitting the cap means the window was
+# not fully covered: run.json window_covered=false and commit refuses without --accept-partial.
+# DECIDED 2026-12-28: 80 (~2 min) so a 3-week gap fits; was 40, which a 3-week gap would hit in busy season.
+FIREHOSE_MAX_PAGES = 80
+# DECIDED 2026-12-28: keep five page-1 cross-checks and flag any in-window row they have that the firehose lacks.
+# Revisit after 3 clean runs in a row (state.json crosscheck_clean_runs). Rejected: firehose only, for now.
+CROSSCHECKS = [
+    ("Intern",            {"career_level_ids[]": 97}),
+    ("Entry",             {"career_level_ids[]": 98}),
+    ("kw:sports science", {"query": "sports science"}),
+    ("kw:biomechanics",   {"query": "biomechanics"}),
+    ("kw:analytics",      {"query": "analytics"}),
 ]
 
-# ---- Pass 2: category lists (all levels) -------------------------------------
-PASS2 = [
-    ("Player Operations",  {"category_ids[]": 344}, True),
-    ("Technical Services", {"category_ids[]": 347}, True),
-]
+# ---- Plausibility bands for "jobs found" ------------------------------------
+# DECIDED 2026-12-28: bands widened from the Dec 28 counts (firehose 8,055, Intern 1,534, Entry 1,951); the old Intern
+# top of 1,500 would flag every run. Rejected: dropping the band check (it catches a silently dropped filter).
+COUNT_BANDS = {"Firehose": (5000, 15000), "Intern": (600, 2500), "Entry": (1500, 3500)}
 
-# ---- Pass 3: keyword sweeps (page 1; page 2 only if page 1 still all-new) ----
-PASS3_TERMS = [
-    "sports science", "baseball operations", "analytics", "analyst", "fellow",
-    "apprentice", "biomechanics", "basketball operations", "high performance",
-]
-
-# ---- Pass 4: org spot-checks ---------------------------------------------------
-# (display name, org page path, fallback search query, org-name match regex)
-PASS4_ORGS = [
-    ("Dodgers",      "/baseball-jobs/los-angeles-dodgers-jobs/los-angeles-dodgers",      "Los Angeles Dodgers", r"dodgers"),
-    ("Rangers",      "/baseball-jobs/texasbaseball/texas-rangers",                        "Texas Rangers",       r"texas rangers"),
-    ("Twins",        "/baseball-jobs/minnesota-twins/minnesota-twins-jobs",               "Minnesota Twins",     r"twins"),
-    ("White Sox",    "/baseball-jobs/chicago-white-sox/chicago-white-sox-",               "White Sox",           r"white sox"),
-    ("Brewers",      "/baseball-jobs/milwaukeebaseball/milwaukee-brewers",                "Milwaukee Brewers",   r"brewers"),
-    ("Royals",       "/baseball-jobs/kansas-city-royals-jobs/kansas-city-royals",         "Kansas City Royals",  r"royals"),
-    ("Rays",         "/baseball-jobs/tampa-bay-rays/tampa-bay-rays",                      "Tampa Bay Rays",      r"\brays\b"),
-    ("Phillies",     "/baseball-jobs/philadelphia-phillies/philadelphia-phillies",        "Phillies",            r"phillies"),
-    ("Yankees",      "/baseball-jobs/new-york-yankees/new-york-yankees",                  "New York Yankees",    r"yankees"),
-    ("Mariners",     "/baseball-jobs/seattle-mariners/seattle-mariners",                  "Seattle Mariners",    r"mariners"),
-    ("Pirates",      "/baseball-jobs/pittsburghpirates/pittsburgh-pirates-jobs",          "Pittsburgh Pirates",  r"pirates"),
-    ("Cardinals AZ", "/football-jobs/arizona-cardinals-jobs/arizona-cardinals",           "Arizona Cardinals",   r"arizona cardinals"),
-    ("Nationals",    "/baseball-jobs/washington-nationals/washington-nationals",          "Washington Nationals",r"nationals"),
-    ("Athletics",    "/baseball-jobs/athletics-jobs/athletics-jobs",                      "Athletics",           r"^athletics$"),
-    ("Pacers",       "/basketball-jobs/pacers/pacers-sports-entertainment",               "Pacers",              r"pacers"),
-    ("Suns",         "/basketball-jobs/phoenix-suns/phoenix-suns",                        "Phoenix Suns",        r"suns"),
-    ("Sparks",       "/basketball-jobs/nbateamjobs/los-angeles-sparks",                   "Los Angeles Sparks",  r"sparks"),
-    ("LAFC",         "/soccer-jobs/los-angeles-football-club/los-angeles-football-club",  "Los Angeles Football Club", r"los angeles football club|lafc"),
-    ("Angel City",   "/soccer-jobs/nwslsoccer/angel-city-fc",                             "Angel City",          r"angel city"),
-    ("Sounders",     "/soccer-jobs/seattle-sounders/seattle-sounders",                    "Seattle Sounders",    r"sounders|reign"),
-]
-# Extra Pass 4 lists that have a query-URL form
-PASS4_LISTS = [
-    ("LA-wide", {"place_name": "Los Angeles, CA"}, False),
-]
-# Path-only collection (no query equivalent known); tried, flagged if blocked
-PASS4_PATHS = [
-    ("Sports-tech collection", "/sports-technology-jobs/sports-technology-careers/sports-technology-jobs"),
-]
-
-# ---- Plausibility bands for "jobs found" (a bare ~10k means filter dropped) ---
-COUNT_BANDS = {
-    "Intern": (600, 1500), "Entry": (1500, 3500), "PT x Player Ops": (150, 800),
-    "PT x Tech Svcs": (60, 400), "PT (all) p1 only": (2000, 6000),
-    "Player Operations": (300, 1200), "Technical Services": (300, 1200),
-}
-
-# ---- Window / cadence constants ---------------------------------------------
-IDS_PER_DAY = 165          # rough posting rate on weekdays [mem]
-CEILING_DAYS = 14          # hard ceiling for "new"
-SEEN_DAYS = 15             # prune seen/log rows older than this
-STALE_GAP = 3000           # newest - watermark bigger than this => watermark stale
-MAX_PAGES = 6              # per paged list (100 rows/page); hitting it is flagged
-# DECIDED 2026-11-30: after a long gap (21 days), widen the window for that run only with
-# `scan.py run --ceiling-days N` (also lifts MAX_PAGES to 10). Rejected: raising CEILING_DAYS here, which
-# would make every weekly run surface 3-week-old postings.
+# ---- "New" window ----------------------------------------------------------------
+# "Most recent" sorts by publish date, not job ID: IDs are assigned at draft time, and 82 postings in the Dec 2026
+# trial went live with IDs below the old watermark. Age labels are exact to the day up to "6 days ago", then whole
+# weeks ("1 week ago" = days 7-13) and months.
+# DECIDED 2026-12-28: new = published inside the window AND id never fetched or reported. Window = the age-label step
+# that contains the time since the last run, plus ONE more step (label rounding is unknown). Rejected: the ID
+# watermark (misses late-published postings), no margin (boundary misses), a fixed +7 days (pages spent only
+# re-finding fetched rows). The first date-based run after migration uses no margin: the old filtered passes never
+# fetched most categories, so a margin would resurface ~140 old never-fetched rows once.
+# Labels seen in Dec 2026 data: N minutes/hours, 1-6 days, 1-3 weeks, 1/2/3 months (no "4 weeks").
+LABEL_STEPS = [0, 1, 2, 3, 4, 5, 6, 7, 14, 21, 30, 60, 90]   # days; 0 = "minutes/hours ago" labels
+# DECIDED 2026-12-28: no margin once the gap reaches 3 weeks. Past that, the next label is a month wide and a one-step
+# margin would mean paging ~30-60 extra days (always hitting the page cap). Hours run up to "23 hours" before
+# "1 day", which suggests labels round down, so the margin is insurance, not a known need.
+# Rejected: a margin on every step.
+MARGIN_MAX_STEP = 14             # the margin applies only while L <= this
+# DECIDED 2026-12-28: prune fetched IDs by fetch date, not by ID, so late-published old IDs still dedupe.
+# Rejected: the old ID-based floor (newest - 30 days of IDs).
+FETCHED_KEEP_DAYS = 45
+SEEN_DAYS = 15                   # prune seen/log rows older than this
 
 # ---- Level buckets -------------------------------------------------------------
 EARLY_LEVELS = {"intern", "entry level", "part time", "fellow", "apprentice"}
@@ -105,7 +88,16 @@ T1 = [
     r"applied performance", r"head of performance", r"performance coach",
     r"performance intern", r"motion capture", r"force plate", r"trackman",
     r"hawk-?eye", r"rapsodo", r"kinatrax", r"player health", r"physical development",
-    r"sport & data", r"sport and data", r"performance analyst", r"performance staff",
+    r"sport & data", r"sport and data", r"performance analy", r"performance staff",
+    # DECIDED 2026-12-28: performance-department titles. Phillies "Performance Lab Associate, Baseball Research" and
+    # Free Jacks "Performance Analysis Internship" sat in Other; Gotham "Performance Fitness Coach" (Director) was
+    # hidden in Excluded by the soft "coach" rule. Tested on 2,013 Dec rows + 242 past reported roles: +13 past roles
+    # caught, 3 new rows surfaced, all on-topic. Rejected: bare \bperformance\b (pulled "Performance Marketing",
+    # "Performance Dining" line cook out of Excluded).
+    r"performance lab", r"baseball research", r"physical performance",
+    r"performance (specialist|associate|assistant|intern|coordinator|therapist|department|fitness)",
+    r"(director|head|coordinator|manager) of (player |athletic |sports? )?performance",
+    r"player (safety|wellbeing|well-being|wellness)", r"exercise scien", r"movement (scien|analy)", r"motion analy",
     # DECIDED 2026-11-02: clinician-scientist / research roles are T1 (Browns Sports Medicine Fellowship landed in
     # Other with no hit). Note T1 overrides HARD_EXCLUDE, so these must stay specific. Rejected: putting them in T2.
     r"sports medicine", r"health (&|and) performance", r"clinician.?scien", r"injury", r"return to play",
@@ -127,6 +119,14 @@ T2 = [
     # Marketing/Partnerships Fellows in Main). Science fellowships still hit T1 via their other words.
     # Rejected: keeping it in T1 with extra business-word excludes (hand-maintained, leaky).
     r"\bfellow(ship)?\b",
+    # DECIDED 2026-12-28: team-side ops/data titles that past reports surfaced from Other (Colts "Football Development
+    # Intern", Athletics "Coordinator, Minor League Operations", Hawk-Eye "Data Assurance Coordinator", St. Louis "BI
+    # Intern"). "development" needs a role word after it so Chiefs "Football Development Coach" (youth) stays out.
+    # Rejected: bare \bdata\b (lifts senior BI directors, same recall).
+    r"\bbi\b(?!-)", r"business intelligence", r"artificial intelligence",
+    r"(baseball|basketball|football|hockey|soccer) (ops\b|research|development (intern|associate|assistant|coordinator|analyst))",
+    r"minor league (operations|development)", r"player personnel",
+    r"data (assurance|operations|quality|collection|intern)",
 ]
 # Tier 3: product / sports tech (priority 3)  — deliberately narrow: no bare "engineer"/"technology"
 T3 = [
@@ -136,6 +136,12 @@ T3 = [
     r"tracking technician", r"application programmer", r"\bux\b", r"coaching & technology",
     r"coaching and technology", r"technology assistant", r"technology analyst", r"baseball technology",
     r"\binnovation\b",  # DECIDED 2026-11-30: NHL "Manager, Innovation – Technology" sat in Excluded (no hit)
+    # DECIDED 2026-12-28: sports-tech/engineering titles past reports pulled from Other (Red Sox "Minor League
+    # Technology Operator" x3, Orioles "Affiliate Technology Coordinator", INDYCAR interns, Ganassi "Simulation
+    # Engineer", NASCAR "CFD / Aerodynamics Engineer"). 0 false positives in the Dec rows. Rejected: bare "engineer"
+    # (building/broadcast engineers).
+    r"technology (operator|coordinator|intern|associate|specialist)", r"engineering intern", r"simulation",
+    r"aerodynamic", r"\bcfd\b", r"\bswe\b",
 ]
 # HARD exclusions: always win, even if a tier keyword also matches
 HARD_EXCLUDE = [
@@ -159,6 +165,12 @@ HARD_EXCLUDE = [
     r"attendant", r"box office", r"premium", r"suite", r"skate guard", r"lifeguard",
     r"insurance", r"risk management", r"purchasing", r"procurement", r"planner",
 ]
+# DECIDED 2026-12-28 (user): analytics titles hit by one of these HARD words go to Other (seen, low priority)
+# instead of Excluded. Spurs "HRIS & People Analytics Analyst", LA Galaxy "Digital Marketing Analyst" and AEG
+# "Partnerships Data & Research" were reported before but were hidden. Finance/accounting/sales-ops analyst titles
+# stay excluded. Rejected: keeping them hidden, and sending them to Main.
+BUSINESS_ANALYTICS_HARD = [r"marketing", r"partnership", r"\bhr\b", r"hris", r"human resource"]
+BUSINESS_ANALYTICS_WORDS = [r"analy", r"\bdata\b", r"research", r"insight"]
 # SOFT exclusions: only applied when no tier keyword matched
 EXCLUDE = [
     r"\bcook\b", r"chef", r"dishwash", r"barista", r"bartend", r"\bserver\b",

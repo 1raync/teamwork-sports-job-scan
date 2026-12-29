@@ -1,6 +1,8 @@
 {
- "watermark": 0,
- "last_run": null,
+ "watermark": 2192358,
+ "last_run": "2026-09-29 (manual)",
+ "last_run_utc": "2026-09-29T21:35:40+00:00",
+ "crosscheck_clean_runs": 0,
  "seen": [
   2192358
  ],
@@ -12,5 +14,7 @@
    "mode": "manual"
   }
  ],
- "fetched": []
+ "fetched": {
+  "2192358": "2026-09-29"
+ }
 }

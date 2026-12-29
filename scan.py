@@ -2,14 +2,16 @@
 """TeamWork Online early-career sports-job scanner.
 
 Usage
-  python scan.py run  [--no-pass4] [--verbose]      fetch everything, write out/candidates.{json,md}, out/run.json
-  python scan.py detail URL [URL ...]               dump the text of 1-2 postings (for the deep-dive section)
-  python scan.py commit --reported ID,ID,... [--mode manual|scheduled]
-                                                    write state.json from out/run.json (watermark, seen, log)
-  python scan.py status                             print the current state summary
+  python scan.py run [--verbose]              fetch the firehose + cross-checks, write out/candidates.{json,md}, out/run.json
+                                              exit 3 = Cloudflare check not cleared: click it in the Chrome window, re-run
+  python scan.py detail URL [URL ...]         dump the text of 1-2 postings (for the deep-dive section)
+  python scan.py commit --reported ID,ID,...  write state.json from out/run.json (last run, seen, fetched, log)
+  python scan.py status                       print the current state summary
+  python scan.py rescore                      re-score the cached out/all_rows.json offline (after editing config.py)
 
-The script does the mechanical work (fetch, parse, dedupe, exclude, keyword-score).
-Claude (or you) reads out/candidates.md, judges fit, writes the report, then commits.
+Pages are fetched through a real Chrome (dedicated profile, attached over CDP): Cloudflare challenges every
+job-listing page for scripted clients. The script does the mechanical work (fetch, parse, dedupe, exclude,
+keyword-score). Claude (or you) reads out/candidates.md, judges fit, writes the report, then commits.
 """
 from __future__ import annotations
 
@@ -17,12 +19,14 @@ import argparse
 import datetime as dt
 import json
 import re
+import shutil
+import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlencode, quote
 
-import requests
 from bs4 import BeautifulSoup
 
 import config as C
@@ -31,12 +35,10 @@ ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "state.json"
 OUT = ROOT / "out"
 OUT.mkdir(exist_ok=True)
+# Present while a Chrome that scan.py launched is still running (e.g. left open after a challenge), so a later
+# run that finds it on the port still closes it at the end.
+MARKER = OUT / ".chrome_launched_by_scan"
 
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
-                        "Accept": "text/html,application/xhtml+xml"})
 SLEEP = 1.2          # politeness delay between fetches
 FLAGS: list[str] = []
 VERBOSE = False
@@ -52,11 +54,15 @@ def flag(msg: str) -> None:
     print("FLAG: " + msg, file=sys.stderr)
 
 
+def now_utc() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
 # --------------------------------------------------------------------------- #
-# Fetching
+# Fetching (real Chrome over CDP)
 # --------------------------------------------------------------------------- #
 def token() -> str:
-    return dt.datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    return now_utc().strftime("%Y%m%d%H%M%S")
 
 
 def list_url(params: dict, page: int | None = None) -> str:
@@ -73,25 +79,97 @@ def list_url(params: dict, page: int | None = None) -> str:
     return f"{C.BASE}/jobs-in-sports?" + urlencode(q, quote_via=quote)
 
 
-def fetch(url: str, retries: int = 1) -> str | None:
-    """GET a page; returns html or None if blocked. Retries once with a fresh token."""
-    for attempt in range(retries + 1):
+class Challenged(Exception):
+    """Cloudflare's check did not clear within CHALLENGE_WAIT_S."""
+
+
+def _cdp_up() -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{C.CDP_PORT}/json/version", timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+class Browser:
+    """One Chrome tab driven over CDP. Launches Chrome with the dedicated profile only if nothing is on the port."""
+
+    def __init__(self) -> None:
+        self.pw = self.browser = self.page = None
+        self.owned = False
+        self.hinted = False
+
+    def open(self) -> "Browser":
+        from playwright.sync_api import sync_playwright
+        if not _cdp_up():
+            profile = Path(C.PROFILE_DIR)
+            profile = profile if profile.is_absolute() else ROOT / profile
+            # A plain launch (no automation flags): Playwright-launched Chrome never clears the challenge.
+            proc = subprocess.Popen([C.CHROME_PATH, f"--remote-debugging-port={C.CDP_PORT}",
+                                     f"--user-data-dir={profile}", "--no-first-run", "about:blank"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            MARKER.write_text(str(proc.pid))
+            for _ in range(80):
+                if _cdp_up():
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError(f"Chrome did not open its debug port {C.CDP_PORT} within 20 s")
+        self.owned = MARKER.exists()
+        self.pw = sync_playwright().start()
+        self.browser = self.pw.chromium.connect_over_cdp(f"http://127.0.0.1:{C.CDP_PORT}")
+        ctx = self.browser.contexts[0]
+        self.page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        return self
+
+    def _title(self) -> str:
+        from playwright.sync_api import Error as PwError
         try:
-            r = SESSION.get(url, timeout=30)
-        except requests.RequestException as e:
-            log(f"  request error {e}")
-            r = None
+            return self.page.title()
+        except PwError as e:     # mid-navigation: treat as still loading. A closed window is a real error.
+            if "closed" in str(e).lower():
+                raise
+            return "Just a moment"
+
+    def get(self, url: str) -> str:
+        from playwright.sync_api import Error as PwError
+        resp = self.page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        deadline = time.time() + C.CHALLENGE_WAIT_S
+        while "Just a moment" in self._title():
+            if not self.hinted:
+                print(f"Cloudflare check in the Chrome window — click it if it asks; waiting up to "
+                      f"{C.CHALLENGE_WAIT_S}s", file=sys.stderr)
+                self.hinted = True
+            if time.time() > deadline:
+                raise Challenged(url)
+            self.page.wait_for_timeout(500)
+        html = ""
+        for attempt in range(2):
+            try:
+                self.page.wait_for_load_state("domcontentloaded")
+                html = self.page.content()
+                break
+            except PwError:      # "page is navigating": a cleared challenge redirects right after its title changes
+                if attempt:
+                    raise
+                self.page.wait_for_timeout(1000)
+        log(f"  {resp.status if resp else '?'} {len(html)}B {url[len(C.BASE):][:90]}")
         time.sleep(SLEEP)
-        if r is not None and r.status_code == 200 and "Just a moment" not in r.text[:2000]:
-            return r.text
-        code = r.status_code if r is not None else "ERR"
-        log(f"  blocked/bad ({code}) attempt {attempt+1}: {url[:90]}")
-        if attempt < retries:
-            url = re.sub(r"([?&])v=\d+", rf"\g<1>v={token()}", url)
-            if "v=" not in url:
-                url += ("&" if "?" in url else "?") + f"v={token()}"
-            time.sleep(2)
-    return None
+        return html
+
+    def close(self, keep_open: bool = False) -> None:
+        if self.owned and not keep_open and self.browser:
+            try:  # graceful close so Chrome flushes the clearance cookie to the profile
+                self.browser.new_browser_cdp_session().send("Browser.close")
+            except Exception:
+                pass
+            for _ in range(40):
+                if not _cdp_up():
+                    MARKER.unlink(missing_ok=True)  # only once it is really gone, so a later run still closes it
+                    break
+                time.sleep(0.25)
+        if self.pw:
+            self.pw.stop()
 
 
 # --------------------------------------------------------------------------- #
@@ -155,13 +233,61 @@ def parse_list(html: str) -> tuple[list[dict], int | None]:
 # State
 # --------------------------------------------------------------------------- #
 def load_state() -> dict:
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
-    return {"watermark": 0, "seen": [], "last_run": None, "log": []}
+    s = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {"seen": [], "last_run": None, "log": []}
+    f = s.get("fetched", {})
+    if isinstance(f, list):
+        # Old format: a bare id list with no fetch dates. Date them by the old last run so the 45-day prune
+        # keeps them about as long as before; commit() backs up the old file before the first new-format write.
+        d = (s.get("last_run") or dt.date.today().isoformat())[:10]
+        s["fetched"] = {str(i): d for i in f}
+        s["_migrated"] = True
+    else:
+        s["fetched"] = f
+    return s
 
 
 def save_state(s: dict) -> None:
+    s.pop("_migrated", None)
     STATE_FILE.write_text(json.dumps(s, indent=1))
+
+
+# --------------------------------------------------------------------------- #
+# Window ("new" = published inside it and never fetched/reported)
+# --------------------------------------------------------------------------- #
+def label_step(days: float | None) -> float:
+    """The age-label step a posting falls in (0 = minutes/hours). Unparsed ages count as newest, i.e. included."""
+    if days is None or days < 0:
+        return 0
+    return max(s for s in C.LABEL_STEPS if s <= days)
+
+
+def window(state: dict, now: dt.datetime) -> dict:
+    if state.get("last_run_utc"):
+        last, margin, note = dt.datetime.fromisoformat(state["last_run_utc"]), True, ""
+    elif state.get("last_run"):
+        # First date-based run after migration: only a date is stored, so measure from 00:00 local that day.
+        last = dt.datetime.combine(dt.date.fromisoformat(state["last_run"][:10]), dt.time()).astimezone()
+        margin = False
+        note = "first date-based run (state had no last_run_utc): window from last run's date, no margin"
+    else:
+        last, margin = now - dt.timedelta(days=14), False
+        note = "no previous run in state.json: window = 14 days, no margin"
+    gap = max(0.0, (now - last).total_seconds() / 86400)   # clock skew must not crash or shrink the window
+    L = label_step(gap)
+    later = [s for s in C.LABEL_STEPS if s > L]
+    if margin and L > C.MARGIN_MAX_STEP:
+        # Instead of a full label step, allow 2 days of slack: where "3 weeks" turns into "1 month" (day 28 or 30)
+        # is unknown, and a gap of 28-29 d must still include rows labelled "1 month".
+        L = label_step(gap + 2)
+        return {"last_run_utc": last.isoformat(timespec="seconds"), "gap_days": round(gap, 2), "L": L, "limit": L,
+                "margin": False, "note": f"gap {gap:.1f} d is 3+ weeks: no label margin (next label is a month wide)"}
+    limit = (later[0] if later else L) if margin else L
+    return {"last_run_utc": last.isoformat(timespec="seconds"), "gap_days": round(gap, 2), "L": L,
+            "limit": limit, "margin": margin, "note": note}
+
+
+def in_window(r: dict, win: dict) -> bool:
+    return label_step(r["age_days"]) <= win["limit"]
 
 
 # --------------------------------------------------------------------------- #
@@ -192,6 +318,8 @@ def score(row: dict) -> dict:
         pts = {"T1": 30, "T2": 20, "T3": 10}[tier] + (10 if early else 0) - (8 if betting else 0)
     elif adjacent and not hard:
         bucket, pts = ("stretch" if senior else "adjacent"), 5 + (3 if early else 0)
+    elif hard and _any(C.BUSINESS_ANALYTICS_HARD, t) and _any(C.BUSINESS_ANALYTICS_WORDS, t):
+        bucket, pts, excl = "other", 0, f"business analytics ({hard})"
     elif excl:
         bucket, pts = "excluded", -1
     elif senior:
@@ -207,7 +335,7 @@ def score(row: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Passes
+# Run
 # --------------------------------------------------------------------------- #
 def add_row(all_rows: dict, r: dict, source: str) -> None:
     if r["id"] in all_rows:
@@ -217,157 +345,135 @@ def add_row(all_rows: dict, r: dict, source: str) -> None:
         all_rows[r["id"]] = r
 
 
-def paged_list(name: str, params: dict, page_all: bool, W: int, cutoff_id: int,
-               band: tuple | None, highest: dict, all_rows: dict) -> None:
-    """Fetch page 1..n of a list; stop after a page whose LAST row id <= W (or age > ceiling)."""
-    page = 1
-    while True:
-        url = list_url(params, page)
-        html = fetch(url)
-        if html is None:
-            flag(f"{name} p{page}: blocked/no response after retry — list not covered ({url.split('&v=')[0]})")
-            return
-        rows, count = parse_list(html)
+def check_band(name: str, count: int | None) -> None:
+    band = C.COUNT_BANDS.get(name)
+    if band and count is not None and not (band[0] <= count <= band[1]):
+        flag(f"{name}: jobs-found {count} outside plausible band {band} — filter may have dropped")
+
+
+def firehose(br: Browser, win: dict, highest: dict, all_rows: dict) -> tuple[int, bool]:
+    """Page the unfiltered newest-first list until a page ends past the window.
+    Returns (pages fetched, whether the whole window was covered)."""
+    name, params = C.FIREHOSE
+    for page in range(1, C.FIREHOSE_MAX_PAGES + 1):
+        rows, count = parse_list(br.get(list_url(params, page)))
         if not rows:
-            flag(f"{name} p{page}: no rows parsed ({url.split('&v=')[0]})")
-            return
-        # verification checks
+            flag(f"{name} p{page}: no rows parsed — WINDOW NOT COVERED past here (re-run; commit will refuse)")
+            return page, False
         if page == 1:
-            if band and count is not None and not (band[0] <= count <= band[1]):
-                flag(f"{name}: jobs-found {count} outside plausible band {band} — filter may have dropped")
-            want = name.split()[0].lower()
-            if want in ("intern", "entry") and rows:
-                lv = [r["level"].lower() for r in rows[:20]]
-                expect = "intern" if want == "intern" else "entry level"
-                if sum(1 for x in lv if x == expect) < len(lv) * 0.8:
-                    flag(f"{name}: level column doesn't match filter (saw {set(lv)})")
-            top = max(r["id"] for r in rows)
-            if top <= W:
-                # stale signature: re-fetch once with a new token
-                html2 = fetch(list_url(params, page))
-                rows2, _ = parse_list(html2) if html2 else ([], None)
-                if rows2 and max(r["id"] for r in rows2) > W:
-                    rows = rows2
-                else:
-                    flag(f"{name}: top id {top} <= watermark {W} — possibly stale or simply quiet")
-        log(f"{name} p{page}: {len(rows)} rows, count={count}, top={rows[0]['id']}, last={rows[-1]['id']}")
+            check_band(name, count)
+            if rows[0]["age_days"] is not None and rows[0]["age_days"] > 3:
+                flag(f"{name}: newest posting is {rows[0]['age']} — list may be stale")
+        log(f"{name} p{page}: {len(rows)} rows, count={count}, ages {rows[0]['age']} … {rows[-1]['age']}")
         for r in rows:
             add_row(all_rows, r, name)
-            highest[name] = max(highest.get(name, 0), r["id"])
-        last = rows[-1]
-        if not page_all or last["id"] <= W or last["id"] < cutoff_id:
-            return
-        if page >= C.MAX_PAGES:
-            flag(f"{name}: page cap {C.MAX_PAGES} hit at id {last['id']} (W {W}, cutoff {cutoff_id}) — older rows not fetched")
-            return
-        if last["age_days"] is not None and last["age_days"] > C.CEILING_DAYS:
-            return
-        page += 1
+            highest["FIREHOSE"] = max(highest.get("FIREHOSE", 0), r["id"])
+        # Sorted by publish date, so ages only grow down the list (0 inversions in 1,900 trial rows). Require the last
+        # 3 rows past the window so one out-of-place card at the bottom of a page cannot end paging early.
+        tail = rows[-3:]
+        if all(r["age_days"] is not None and label_step(r["age_days"]) > win["limit"] for r in tail):
+            return page, True
+    flag(f"{name}: page cap {C.FIREHOSE_MAX_PAGES} hit inside the window (limit {win['limit']} d, oldest fetched "
+         f"{rows[-1]['age']}) — WINDOW NOT COVERED; commit needs --accept-partial")
+    return C.FIREHOSE_MAX_PAGES, False
+
+
+def crosscheck(br: Browser, win: dict, fh_ids: set, highest: dict, all_rows: dict) -> dict:
+    out = {}
+    for name, params in C.CROSSCHECKS:
+        rows, count = parse_list(br.get(list_url(params)))
+        if not rows:
+            flag(f"cross-check {name}: no rows parsed")
+            out[name] = {"rows": 0, "in_window": 0, "misses": [], "ok": False}
+            continue
+        check_band(name, count)
+        if name in ("Intern", "Entry"):
+            lv = [r["level"].lower() for r in rows[:20]]
+            expect = "intern" if name == "Intern" else "entry level"
+            if sum(1 for x in lv if x == expect) < len(lv) * 0.8:
+                flag(f"{name}: level column doesn't match filter (saw {set(lv)})")
+        win_rows = [r for r in rows if in_window(r, win)]
+        # A posting that went live after the firehose was read shows "minutes ago"; that is not a firehose miss.
+        misses = [r["id"] for r in win_rows if r["id"] not in fh_ids
+                  and not (r["age_days"] is not None and r["age_days"] < 1 / 24)]
+        if misses:
+            flag(f"cross-check {name}: {len(misses)} in-window rows missing from the firehose: {misses[:10]}")
+        for r in rows:
+            add_row(all_rows, r, name)
+            highest["CROSSCHECK"] = max(highest.get("CROSSCHECK", 0), r["id"])
+        out[name] = {"rows": len(rows), "in_window": len(win_rows), "misses": misses, "ok": True}
+        log(f"cross-check {name}: {len(rows)} rows, {len(win_rows)} in window, {len(misses)} misses")
+    return out
 
 
 def run(args) -> None:
-    if args.ceiling_days:
-        C.CEILING_DAYS = args.ceiling_days
-        C.MAX_PAGES = max(C.MAX_PAGES, 10)
-        flag(f"lookback widened for this run: ceiling {C.CEILING_DAYS} days, page cap {C.MAX_PAGES}")
     state = load_state()
-    W = int(state.get("watermark", 0))
+    started = now_utc()
+    win = window(state, started)
+    if win["note"]:
+        flag(win["note"])
+    if state.get("crosscheck_clean_runs", 0) >= 3:
+        flag(f"cross-checks clean for {state['crosscheck_clean_runs']} runs in a row — consider dropping them (your call)")
+    print(f"window: published ≤ {win['limit']} d (last run {win['last_run_utc']}, gap {win['gap_days']} d, "
+          f"margin {'on' if win['margin'] else 'off'})", file=sys.stderr)
     seen = set(int(x) for x in state.get("seen", []))
-    fetched_before = set(int(x) for x in state.get("fetched", []))
+    fetched_before = set(int(x) for x in state["fetched"])
     highest: dict[str, int] = {}
     all_rows: dict[int, dict] = {}
-    started = dt.datetime.utcnow()
 
-    # A first cheap fetch to learn the newest id (for the 14-day ceiling)
-    probe = fetch(list_url({"career_level_ids[]": 97}))
-    probe_rows, _ = parse_list(probe) if probe else ([], None)
-    newest_guess = max((r["id"] for r in probe_rows), default=W)
-    cutoff_id = newest_guess - C.IDS_PER_DAY * C.CEILING_DAYS
-    if W and newest_guess - W > C.STALE_GAP:
-        flag(f"watermark stale (newest {newest_guess} - W {W} > {C.STALE_GAP}); lookback capped at {C.CEILING_DAYS} days")
-    if W and W > newest_guess + 50:
-        flag(f"watermark {W} newer than newest id {newest_guess} — ignoring W, using {C.CEILING_DAYS}-day window")
-        W = 0
+    # Until finalize() succeeds, out/ must not look like a finished run: a crash would otherwise leave the previous
+    # run's complete run.json for commit to accept.
+    (OUT / "run.json").write_text(json.dumps(
+        {"started_utc": started.isoformat(timespec="seconds"), "complete": False, "flags": ["run did not finish"]}))
+    (OUT / "candidates.md").write_text("# INCOMPLETE RUN — scan.py run did not finish; nothing to judge.\n",
+                                       encoding="utf-8")
+    br = Browser()
+    keep_open = False
+    try:
+        br.open()
+        pages, covered = firehose(br, win, highest, all_rows)
+        fh_ids = set(all_rows)
+        cross = crosscheck(br, win, fh_ids, highest, all_rows)
+    except Challenged as e:
+        keep_open = True  # leave the window up so the check can be clicked; the re-run reuses and closes it
+        flag(f"Cloudflare check not cleared within {C.CHALLENGE_WAIT_S}s at {str(e)[:90]}")
+        (OUT / "run.json").write_text(json.dumps(
+            {"started_utc": started.isoformat(timespec="seconds"), "complete": False, "flags": FLAGS}, indent=1))
+        (OUT / "candidates.md").write_text("# INCOMPLETE RUN — Cloudflare check not cleared; nothing to judge.\n",
+                                           encoding="utf-8")
+        print("CHALLENGE NOT CLEARED — click the check in the Chrome window, then re-run `python scan.py run`.",
+              file=sys.stderr)
+        sys.exit(3)
+    finally:
+        br.close(keep_open=keep_open)
 
-    print(f"W={W}  newest≈{newest_guess}  {C.CEILING_DAYS}-day cutoff id≈{cutoff_id}", file=sys.stderr)
-
-    # Pass 1 + 2
-    for pname, lists in (("P1", C.PASS1), ("P2", C.PASS2)):
-        for name, params, page_all in lists:
-            paged_list(name, params, page_all, W, cutoff_id, C.COUNT_BANDS.get(name), highest, all_rows)
-            highest[pname] = max(highest.get(pname, 0), highest.get(name, 0))
-
-    # Pass 3: keyword sweeps (relevance-sorted; judge by id)
-    for term in C.PASS3_TERMS:
-        name = f"kw:{term}"
-        page = 1
-        while page <= 2:
-            html = fetch(list_url({"query": term}, page))
-            if html is None:
-                flag(f"{name} p{page}: blocked ({term})")
-                break
-            rows, _ = parse_list(html)
-            for r in rows:
-                add_row(all_rows, r, name)
-                highest["P3"] = max(highest.get("P3", 0), r["id"])
-            log(f"{name} p{page}: {len(rows)} rows")
-            if not rows or min(r["id"] for r in rows) <= W:
-                break
-            page += 1
-
-    # Pass 4: org pages (path URL, fallback to org-name search) + LA list + collections
-    if not args.no_pass4:
-        for disp, path, query, org_rx in C.PASS4_ORGS:
-            name = f"org:{disp}"
-            html = fetch(f"{C.BASE}{path}?v={token()}", retries=0)
-            rows = parse_list(html)[0] if html else []
-            if html is None or not rows:
-                html2 = fetch(list_url({"query": query}))
-                rows = [r for r in (parse_list(html2)[0] if html2 else []) if re.search(org_rx, r["org"], re.I)]
-                if html is None:
-                    log(f"{name}: path page blocked, used search fallback ({len(rows)} rows)")
-                    FLAGS.append(f"{name}: org page challenged by Cloudflare, used search fallback ({len(rows)} rows)")
-            for r in rows:
-                add_row(all_rows, r, name)
-                highest["P4"] = max(highest.get("P4", 0), r["id"])
-        for name, params, page_all in C.PASS4_LISTS:
-            paged_list(name, params, page_all, W, cutoff_id, None, highest, all_rows)
-            highest["P4"] = max(highest.get("P4", 0), highest.get(name, 0))
-        for name, path in C.PASS4_PATHS:
-            html = fetch(f"{C.BASE}{path}?v={token()}")
-            rows = parse_list(html)[0] if html else []
-            if html is None:
-                flag(f"{name}: blocked by Cloudflare — not covered ({C.BASE}{path})")
-            for r in rows:
-                add_row(all_rows, r, name)
-                highest["P4"] = max(highest.get("P4", 0), r["id"])
-
+    none_age = sum(1 for r in all_rows.values() if r["age_days"] is None)
+    if none_age:
+        flag(f"{none_age} rows had an unparsed age label — treated as inside the window")
     (OUT / "all_rows.json").write_text(json.dumps(list(all_rows.values()), indent=0))
-    finalize(all_rows, W, seen, fetched_before, highest, started, state, newest_guess)
+    finalize(all_rows, win, seen, fetched_before,
+             {"firehose_pages": pages, "window_covered": covered, "crosscheck": cross, "highest": highest},
+             started, state)
 
 
-def finalize(all_rows, W, seen, fetched_before, highest, started, state, newest_guess=0):
-    newest = max(all_rows) if all_rows else newest_guess
-    cutoff_id = newest - C.IDS_PER_DAY * C.CEILING_DAYS
-
-    # NEW = never fetched/reported before AND (id > W OR id within the 14-day ceiling)
+def finalize(all_rows, win, seen, fetched_before, extra, started, state, only_ids=None) -> None:
+    newest = max(all_rows, default=0)
     new_rows = []
     for r in all_rows.values():
-        if r["id"] in seen or r["id"] in fetched_before:
+        if only_ids is not None:
+            if r["id"] not in only_ids:
+                continue
+        elif r["id"] in seen or r["id"] in fetched_before or not in_window(r, win):
             continue
-        if r["id"] > W or r["id"] >= cutoff_id:
-            r["id_age_days"] = round((newest - r["id"]) / C.IDS_PER_DAY, 1)
-            r["sources"] = sorted(set(r["sources"]))
-            new_rows.append(score(r))
+        r["sources"] = sorted(set(r["sources"]))
+        new_rows.append(score(r))
     order = {"main": 0, "stretch": 1, "adjacent": 2, "other": 3, "excluded": 4}
     new_rows.sort(key=lambda r: (order[r["bucket"]], -r["score"], -r["id"]))
 
     run_info = {
-        "started_utc": started.isoformat(timespec="seconds"),
-        "watermark_read": W, "newest_id": newest, "cutoff_id": cutoff_id, "ceiling_days": C.CEILING_DAYS,
-        "highest": {k: highest.get(k) for k in ("P1", "P2", "P3", "P4")},
-        "rows_fetched": len(all_rows), "new_rows": len(new_rows),
-        "flags": FLAGS, "fetched_ids": sorted(all_rows),
+        "started_utc": started.isoformat(timespec="seconds"), "window": win, "newest_id": newest,
+        **extra, "rows_fetched": len(all_rows), "new_rows": len(new_rows),
+        "flags": FLAGS, "fetched_ids": sorted(all_rows), "complete": True,
     }
     (OUT / "run.json").write_text(json.dumps(run_info, indent=1))
     (OUT / "candidates.json").write_text(json.dumps(
@@ -378,34 +484,45 @@ def finalize(all_rows, W, seen, fetched_before, highest, started, state, newest_
     for r in new_rows:
         counts[r["bucket"]] = counts.get(r["bucket"], 0) + 1
     print(f"rows fetched={len(all_rows)}  new={len(new_rows)}  {counts}", file=sys.stderr)
-    print(f"highest per pass: {run_info['highest']}", file=sys.stderr)
+    print(f"firehose pages={extra['firehose_pages']}  highest {extra['highest']}  "
+          f"cross-check misses={sum(len(v['misses']) for v in extra['crosscheck'].values())}", file=sys.stderr)
     print(f"wrote {OUT/'candidates.md'}", file=sys.stderr)
 
 
 def rescore(args) -> None:
     """Re-run scoring/markdown from the cached out/all_rows.json (no network). Handy after editing config.py."""
     state = load_state()
-    rows = {r["id"]: r for r in json.loads((OUT / "all_rows.json").read_text())}
     prev = json.loads((OUT / "run.json").read_text())
-    C.CEILING_DAYS = prev.get("ceiling_days", C.CEILING_DAYS)  # keep a widened run's window on rescore
+    if not prev.get("complete"):
+        sys.exit("out/run.json is not a complete run — nothing to rescore")
+    rows = {r["id"]: r for r in json.loads((OUT / "all_rows.json").read_text())}
     for r in rows.values():
-        for k in ("tier", "bucket", "score", "why", "la", "id_age_days"):
+        for k in ("tier", "bucket", "score", "why", "la"):
             r.pop(k, None)
+    # "New" does not depend on scoring, so reuse the run's own new set. Recomputing it against state.json would
+    # come back empty once the run is committed (its rows are in `fetched` by then).
+    new_ids = {r["id"] for r in json.loads((OUT / "all_new.json").read_text())}
     FLAGS[:] = prev.get("flags", [])
-    highest = {k: v for k, v in prev["highest"].items()}
-    finalize(rows, int(prev["watermark_read"]), set(state.get("seen", [])), set(state.get("fetched", [])),
-             highest, dt.datetime.fromisoformat(prev["started_utc"]), state)
+    finalize(rows, prev["window"], set(), set(),
+             {k: prev.get(k, True) for k in ("firehose_pages", "window_covered", "crosscheck", "highest")},
+             dt.datetime.fromisoformat(prev["started_utc"]), state, only_ids=new_ids)
 
 
 def write_markdown(rows: list[dict], info: dict, state: dict) -> None:
     def line(r):
         la = " 📍" if r.get("la") else ""
         return (f"| {r['id']} | [{r['title']}]({r['url']}) | {r['org']} | {r['location']}{la} | "
-                f"{r['level']} | {r['age'] or '~'+str(r['id_age_days'])+'d'} | {r['why'] or ''} |")
+                f"{r['level']} | {r['age'] or '?'} | {r['why'] or ''} |")
     hdr = "| ID | Title | Org | Location | Level | Age | Hit |\n|---|---|---|---|---|---|---|"
-    md = [f"# Candidates — run {info['started_utc']}Z",
-          f"W read {info['watermark_read']} · newest {info['newest_id']} · {C.CEILING_DAYS}-day cutoff id {info['cutoff_id']} · "
-          f"last run {state.get('last_run')} · highest/pass {info['highest']}", ""]
+    win = info["window"]
+    cc = " · ".join(f"{k} {v['in_window']}/{v['rows']} in window, {len(v['misses'])} missing"
+                    for k, v in info["crosscheck"].items())
+    md = [f"# Candidates — run {info['started_utc']}",
+          f"Window: published ≤ {win['limit']} d (last run {win['last_run_utc']}, gap {win['gap_days']} d, "
+          f"margin {'on' if win['margin'] else 'off'}) · newest ID {info['newest_id']} · "
+          f"firehose pages {info['firehose_pages']} ({'window covered' if info['window_covered'] else 'WINDOW NOT COVERED'})"
+          f" · highest {info['highest']} · last run {state.get('last_run')}",
+          f"Cross-checks: {cc}", ""]
     if info["flags"]:
         md += ["## Flags"] + [f"- {f}" for f in info["flags"]] + [""]
     for bucket, title in (("main", "Main (tier hit, early-career)"),
@@ -437,51 +554,79 @@ def write_markdown(rows: list[dict], info: dict, state: dict) -> None:
 # detail / commit / status
 # --------------------------------------------------------------------------- #
 def detail(args) -> None:
-    for url in args.urls:
-        html = fetch(url if "?" in url else f"{url}?v={token()}")
-        print(f"\n===== {url}")
-        if html is None:
-            print("BLOCKED by Cloudflare from this network — use WebFetch for this one.")
-            continue
-        soup = BeautifulSoup(html, "html.parser")
-        for s in soup(["script", "style", "nav", "footer", "header", "form"]):
-            s.decompose()
-        main = soup.select_one("main") or soup.body
-        text = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))
-        # trim boilerplate after the apply block if present
-        cut = text.find("Similar Jobs")
-        print(text[:cut] if cut > 0 else text[:8000])
+    br = Browser()
+    keep_open = False
+    try:
+        br.open()
+        for url in args.urls:
+            html = br.get(url if "?" in url else f"{url}?v={token()}")
+            print(f"\n===== {url}")
+            soup = BeautifulSoup(html, "html.parser")
+            for s in soup(["script", "style", "nav", "footer", "header", "form"]):
+                s.decompose()
+            main = soup.select_one("main") or soup.body
+            text = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))
+            # trim boilerplate after the apply block if present
+            cut = text.find("Similar Jobs")
+            print(text[:cut] if cut > 0 else text[:8000])
+    except Challenged:
+        keep_open = True
+        print("CHALLENGE NOT CLEARED — click the check in the Chrome window, then re-run.", file=sys.stderr)
+        sys.exit(3)
+    finally:
+        br.close(keep_open=keep_open)
 
 
 def commit(args) -> None:
     state = load_state()
     info = json.loads((OUT / "run.json").read_text())
-    cands = {r["id"]: r for r in json.loads((OUT / "all_new.json").read_text())}
+    if not info.get("complete"):
+        sys.exit("out/run.json is not a complete run (challenge not cleared, crash, or old format) — nothing committed")
+    if not info.get("window_covered", False) and not args.accept_partial:
+        sys.exit("the firehose did not cover the whole window (see Flags) — re-run, or if it hit the page cap after a "
+                 "long gap, commit with --accept-partial to accept that older postings were not fetched. "
+                 "Nothing committed.")
     today = dt.date.today().isoformat()
+    if state.get("_migrated") and STATE_FILE.exists():
+        backup = STATE_FILE.with_name(f"state.backup-{today}.json")
+        if not backup.exists():
+            shutil.copy2(STATE_FILE, backup)
+            print(f"backed up old-format state to {backup.name}")
+    cands = {r["id"]: r for r in json.loads((OUT / "all_new.json").read_text())}
     reported = [int(x) for x in re.split(r"[,\s]+", args.reported.strip()) if x]
-    old_W = int(state.get("watermark", 0))
-    state["watermark"] = max(old_W, int(info["newest_id"]))
     keep_after = (dt.date.today() - dt.timedelta(days=C.SEEN_DAYS)).isoformat()
     log_rows = [x for x in state.get("log", []) if x.get("reported", "9999") >= keep_after]
-    for i in reported:
+    logged = {x["id"] for x in log_rows}
+    for i in (i for i in dict.fromkeys(reported) if i not in logged):  # re-committing must not duplicate entries
         r = cands.get(i, {})
         log_rows.insert(0, {"id": i, "role": f"{r.get('org','?')} – {r.get('title','?')}",
-                            "reported": today, "mode": args.mode})
+                            "reported": today, "mode": "manual"})
     state["log"] = sorted(log_rows, key=lambda x: (x["reported"], x["id"]), reverse=True)
     state["seen"] = sorted({x["id"] for x in state["log"]}, reverse=True)
-    floor = int(info["newest_id"]) - C.IDS_PER_DAY * 30
-    fetched = set(int(x) for x in state.get("fetched", [])) | set(info.get("fetched_ids", []))
-    state["fetched"] = sorted((i for i in fetched if i >= floor), reverse=True)
-    state["last_run"] = f"{today} ({args.mode})"
+    fetched = dict(state["fetched"])
+    for i in info["fetched_ids"]:
+        fetched.setdefault(str(i), today)
+    floor = (dt.date.today() - dt.timedelta(days=C.FETCHED_KEEP_DAYS)).isoformat()
+    state["fetched"] = {k: v for k, v in sorted(fetched.items(), key=lambda kv: -int(kv[0])) if v >= floor}
+    clean = all(v["ok"] and not v["misses"] for v in info["crosscheck"].values())
+    if state.get("last_run_utc") != info["started_utc"]:  # re-committing the same run must not count twice
+        state["crosscheck_clean_runs"] = state.get("crosscheck_clean_runs", 0) + 1 if clean else 0
+    old_W = int(state.get("watermark", 0))
+    state["watermark"] = max(old_W, int(info["newest_id"]))   # sanity number only; "new" is date-based
+    state["last_run_utc"] = info["started_utc"]
+    state["last_run"] = f"{today} (manual)"
     save_state(state)
-    print(f"Watermark {old_W} → {state['watermark']}; seen={len(state['seen'])}; fetched={len(state['fetched'])}; "
-          f"+{len(reported)} reported; last_run={state['last_run']}")
+    print(f"Window ≤ {info['window']['limit']} d · newest ID {old_W} → {state['watermark']}; "
+          f"seen={len(state['seen'])}; fetched={len(state['fetched'])}; +{len(reported)} reported; "
+          f"cross-checks clean runs={state['crosscheck_clean_runs']}; last_run_utc={state['last_run_utc']}")
 
 
 def status(args) -> None:
     s = load_state()
-    print(f"Watermark: {s['watermark']}\nLast run: {s['last_run']}\nSeen: {len(s['seen'])} ids")
-    for x in s["log"][:10]:
+    print(f"Last run: {s.get('last_run')}  (utc {s.get('last_run_utc')})\nNewest ID seen: {s.get('watermark')}\n"
+          f"Seen: {len(s.get('seen', []))} ids · fetched: {len(s['fetched'])} ids · "
+          f"cross-check clean runs: {s.get('crosscheck_clean_runs', 0)}")
+    for x in s.get("log", [])[:10]:
         print(f"  {x['id']}  {x['role']}  ({x['reported']})")
 
 
@@ -489,11 +634,14 @@ def main() -> None:
     global VERBOSE
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
-    r = sub.add_parser("run"); r.add_argument("--no-pass4", action="store_true"); r.add_argument("--verbose", action="store_true")
-    r.add_argument("--ceiling-days", type=int, default=0, help="widen the lookback for this run only (after a long gap)")
+    r = sub.add_parser("run"); r.add_argument("--verbose", action="store_true")
     d = sub.add_parser("detail"); d.add_argument("urls", nargs="+")
-    c = sub.add_parser("commit"); c.add_argument("--reported", default=""); c.add_argument("--mode", default="manual")
+    c = sub.add_parser("commit"); c.add_argument("--reported", default="")
+    c.add_argument("--accept-partial", action="store_true",
+                   help="commit a run whose firehose hit the page cap (older postings in the window are lost)")
     sub.add_parser("status"); sub.add_parser("rescore")
+    # Piped stdout is cp1252 on Windows and posting text / the commit line contain "≤", "→", emoji.
+    sys.stdout.reconfigure(encoding="utf-8")
     a = p.parse_args()
     VERBOSE = getattr(a, "verbose", False)
     {"run": run, "detail": detail, "commit": commit, "status": status, "rescore": rescore, None: lambda _: p.print_help()}[a.cmd](a)
